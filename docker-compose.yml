@@ -1,0 +1,472 @@
+name: service-event-data-platform
+
+x-mongo-common: &mongo-common
+  image: mongo:7.0.14
+  profiles: ["core"]
+  restart: unless-stopped
+  networks:
+    - data_platform
+  environment: &mongo-env
+    MONGO_KEYFILE_SECRET: ${MONGO_KEYFILE_SECRET:-change_me_min_6_chars_replica_keyfile_secret_for_dev_only}
+  entrypoint:
+    - /bin/bash
+    - -c
+    - |
+      set -euo pipefail
+      printf '%s' "$$MONGO_KEYFILE_SECRET" > /tmp/mongo-keyfile
+      chown mongodb:mongodb /tmp/mongo-keyfile
+      chmod 400 /tmp/mongo-keyfile
+      exec docker-entrypoint.sh mongod \
+        --replSet "${MONGO_REPLICA_SET:-rs0}" \
+        --bind_ip_all \
+        --keyFile /tmp/mongo-keyfile \
+        --wiredTigerCacheSizeGB 0.25
+  healthcheck:
+    test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
+    interval: 10s
+    timeout: 5s
+    retries: 10
+    start_period: 15s
+
+services:
+  mongo1:
+    <<: *mongo-common
+    container_name: sedp-mongo1
+    hostname: mongo1
+    ports:
+      - "27017:27017"
+    environment:
+      <<: *mongo-env
+      MONGO_INITDB_ROOT_USERNAME: ${MONGO_ROOT_USER:-admin}
+      MONGO_INITDB_ROOT_PASSWORD: ${MONGO_ROOT_PASSWORD:-change_me_root_password}
+    volumes:
+      - mongo1_data:/data/db
+
+  mongo2:
+    <<: *mongo-common
+    container_name: sedp-mongo2
+    hostname: mongo2
+    ports:
+      - "27018:27017"
+    volumes:
+      - mongo2_data:/data/db
+
+  mongo3:
+    <<: *mongo-common
+    container_name: sedp-mongo3
+    hostname: mongo3
+    ports:
+      - "27019:27017"
+    volumes:
+      - mongo3_data:/data/db
+
+  mongo-init:
+    image: mongo:7.0.14
+    container_name: sedp-mongo-init
+    profiles: ["core"]
+    restart: "no"
+    networks:
+      - data_platform
+    depends_on:
+      mongo1:
+        condition: service_healthy
+      mongo2:
+        condition: service_healthy
+      mongo3:
+        condition: service_healthy
+    environment:
+      MONGO_REPLICA_SET: ${MONGO_REPLICA_SET:-rs0}
+      MONGO_ROOT_USER: ${MONGO_ROOT_USER:-admin}
+      MONGO_ROOT_PASSWORD: ${MONGO_ROOT_PASSWORD:-change_me_root_password}
+      MONGO_APP_USER: ${MONGO_APP_USER:-roadside_app}
+      MONGO_APP_PASSWORD: ${MONGO_APP_PASSWORD:-change_me_app_password}
+      MONGO_DATABASE: ${MONGO_DATABASE:-roadside_ops}
+    volumes:
+      - ./infra/mongo:/scripts:ro
+    entrypoint: ["/bin/bash", "/scripts/init-replica.sh"]
+
+  api:
+    build:
+      context: .
+      dockerfile: services/api/Dockerfile
+    container_name: sedp-api
+    profiles: ["core"]
+    restart: unless-stopped
+    networks:
+      - data_platform
+    ports:
+      - "${API_PORT:-8000}:8000"
+    depends_on:
+      mongo-init:
+        condition: service_completed_successfully
+    environment:
+      ENVIRONMENT: ${ENVIRONMENT:-development}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      MONGO_URI: ${MONGO_URI:-mongodb://roadside_app:change_me_app_password@mongo1:27017,mongo2:27017,mongo3:27017/roadside_ops?replicaSet=rs0&authSource=roadside_ops}
+      MONGO_DATABASE: ${MONGO_DATABASE:-roadside_ops}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/ready', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  # ============================================================================
+  # Phase 2: Streaming (Kafka KRaft + Debezium CDC + MinIO + Spark Streaming)
+  # ============================================================================
+  kafka:
+    image: apache/kafka:3.8.1
+    container_name: sedp-kafka
+    profiles: ["streaming"]
+    restart: unless-stopped
+    networks:
+      - data_platform
+    ports:
+      - "29092:29092"
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://0.0.0.0:9092,CONTROLLER://0.0.0.0:9093,EXTERNAL://0.0.0.0:29092
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092,EXTERNAL://localhost:29092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,EXTERNAL:PLAINTEXT
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+      KAFKA_HEAP_OPTS: "-Xmx512M -Xms256M"
+    volumes:
+      - kafka_data:/tmp/kraft-combined-logs
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list >/dev/null 2>&1"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+      start_period: 20s
+
+  kafka-init:
+    image: apache/kafka:3.8.1
+    container_name: sedp-kafka-init
+    profiles: ["streaming"]
+    restart: "no"
+    networks:
+      - data_platform
+    depends_on:
+      kafka:
+        condition: service_healthy
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      MONGO_DATABASE: ${MONGO_DATABASE:-roadside_ops}
+    volumes:
+      - ./infra/kafka:/scripts:ro
+    entrypoint: ["/bin/bash", "/scripts/init-topics.sh"]
+
+  kafka-connect:
+    image: quay.io/debezium/connect:2.7.3.Final
+    container_name: sedp-kafka-connect
+    profiles: ["streaming"]
+    restart: unless-stopped
+    networks:
+      - data_platform
+    ports:
+      - "8083:8083"
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
+    environment:
+      BOOTSTRAP_SERVERS: kafka:9092
+      GROUP_ID: sedp-connect-cluster
+      CONFIG_STORAGE_TOPIC: _connect_configs
+      OFFSET_STORAGE_TOPIC: _connect_offsets
+      STATUS_STORAGE_TOPIC: _connect_status
+      CONFIG_STORAGE_REPLICATION_FACTOR: 1
+      OFFSET_STORAGE_REPLICATION_FACTOR: 1
+      STATUS_STORAGE_REPLICATION_FACTOR: 1
+      KEY_CONVERTER: org.apache.kafka.connect.json.JsonConverter
+      VALUE_CONVERTER: org.apache.kafka.connect.json.JsonConverter
+      HEAP_OPTS: "-Xmx512M -Xms256M"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:8083/connectors >/dev/null 2>&1"]
+      interval: 15s
+      timeout: 5s
+      retries: 12
+      start_period: 25s
+
+  debezium-init:
+    image: curlimages/curl:8.11.1
+    container_name: sedp-debezium-init
+    profiles: ["streaming"]
+    restart: "no"
+    networks:
+      - data_platform
+    depends_on:
+      kafka-connect:
+        condition: service_healthy
+    environment:
+      KAFKA_CONNECT_URL: http://kafka-connect:8083
+      MONGO_ROOT_USER: ${MONGO_ROOT_USER:-admin}
+      MONGO_ROOT_PASSWORD: ${MONGO_ROOT_PASSWORD:-change_me_root_password}
+      MONGO_REPLICA_SET: ${MONGO_REPLICA_SET:-rs0}
+      MONGO_DATABASE: ${MONGO_DATABASE:-roadside_ops}
+    volumes:
+      - ./infra/kafka-connect:/scripts:ro
+    entrypoint: ["/bin/sh", "/scripts/register-connectors.sh"]
+
+  minio:
+    image: minio/minio:RELEASE.2024-11-07T00-52-20Z
+    container_name: sedp-minio
+    profiles: ["streaming", "batch"]
+    restart: unless-stopped
+    networks:
+      - data_platform
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-change_me_minio_password}
+    command: server /data --console-address ":9001"
+    volumes:
+      - minio_data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:9000/minio/health/live >/dev/null 2>&1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  minio-init:
+    image: minio/mc:RELEASE.2024-11-05T11-29-45Z
+    container_name: sedp-minio-init
+    profiles: ["streaming", "batch"]
+    restart: "no"
+    networks:
+      - data_platform
+    depends_on:
+      minio:
+        condition: service_healthy
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-change_me_minio_password}
+      MINIO_BUCKET: ${MINIO_BUCKET:-lakehouse}
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        mc alias set local http://minio:9000 "$$MINIO_ROOT_USER" "$$MINIO_ROOT_PASSWORD"
+        mc mb --ignore-existing "local/$$MINIO_BUCKET"
+        echo "[minio-init] Bucket $$MINIO_BUCKET ready."
+
+  spark-streaming:
+    build:
+      context: .
+      dockerfile: pipelines/Dockerfile
+    container_name: sedp-spark-streaming
+    profiles: ["streaming"]
+    restart: unless-stopped
+    networks:
+      - data_platform
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
+      minio-init:
+        condition: service_completed_successfully
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      MINIO_ENDPOINT: http://minio:9000
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-change_me_minio_password}
+      MINIO_BUCKET: ${MINIO_BUCKET:-lakehouse}
+      STREAM_TRIGGER_INTERVAL: "10 seconds"
+    command:
+      - /opt/spark/bin/spark-submit
+      - --master
+      - local[2]
+      - --driver-memory
+      - 768m
+      - /opt/platform/pipelines/streaming/bronze_ingest.py
+
+  # ============================================================================
+  # Phase 3 & 4: Batch ETL (Spark) + PostgreSQL Star Schema Warehouse + dbt
+  # ============================================================================
+  postgres:
+    image: postgres:16.4-alpine
+    container_name: sedp-postgres
+    profiles: ["warehouse", "batch", "orchestration"]
+    restart: unless-stopped
+    networks:
+      - data_platform
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-warehouse}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change_me_postgres_password}
+      POSTGRES_DB: ${POSTGRES_DB:-roadside_dw}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./infra/postgres/init-warehouse.sql:/docker-entrypoint-initdb.d/01-init-warehouse.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER:-warehouse} -d $${POSTGRES_DB:-roadside_dw}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  spark-batch:
+    build:
+      context: .
+      dockerfile: pipelines/Dockerfile
+    container_name: sedp-spark-batch
+    profiles: ["batch"]
+    restart: "no"
+    networks:
+      - data_platform
+    depends_on:
+      minio-init:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+    environment:
+      MINIO_ENDPOINT: http://minio:9000
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-change_me_minio_password}
+      MINIO_BUCKET: ${MINIO_BUCKET:-lakehouse}
+      POSTGRES_DSN: postgresql://${POSTGRES_USER:-warehouse}:${POSTGRES_PASSWORD:-change_me_postgres_password}@postgres:5432/${POSTGRES_DB:-roadside_dw}
+    entrypoint: ["/bin/bash", "-c"]
+    command:
+      - |
+        RUN_DATE="$${RUN_DATE:-$$(date -u +%Y-%m-%d)}"
+        /opt/spark/bin/spark-submit --master local[2] --driver-memory 768m /opt/platform/pipelines/batch/bronze_to_silver.py --run-date "$$RUN_DATE"
+        /opt/spark/bin/spark-submit --master local[2] --driver-memory 768m /opt/platform/pipelines/batch/silver_to_gold.py --run-date "$$RUN_DATE"
+        python3 -m quality.run_checks --run-date "$$RUN_DATE" --layer gold
+        /opt/spark/bin/spark-submit --master local[2] --driver-memory 768m /opt/platform/pipelines/batch/load_postgres.py --run-date "$$RUN_DATE"
+
+  dbt:
+    build:
+      context: .
+      dockerfile: warehouse/dbt/Dockerfile
+    container_name: sedp-dbt
+    profiles: ["warehouse"]
+    restart: "no"
+    networks:
+      - data_platform
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+      POSTGRES_USER: ${POSTGRES_USER:-warehouse}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change_me_postgres_password}
+      POSTGRES_DB: ${POSTGRES_DB:-roadside_dw}
+    command: ["build"]
+
+  # ============================================================================
+  # Phase 5: Orchestration (Apache Airflow)
+  # ============================================================================
+  airflow:
+    image: apache/airflow:2.10.3-python3.12
+    container_name: sedp-airflow
+    profiles: ["orchestration"]
+    restart: unless-stopped
+    networks:
+      - data_platform
+    ports:
+      - "8080:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      AIRFLOW__CORE__EXECUTOR: LocalExecutor
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://${POSTGRES_USER:-warehouse}:${POSTGRES_PASSWORD:-change_me_postgres_password}@postgres:5432/airflow
+      AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+      AIRFLOW__WEBSERVER__EXPOSE_CONFIG: "false"
+      PYTHONPATH: /opt/platform
+      MINIO_ENDPOINT: http://minio:9000
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-change_me_minio_password}
+      MINIO_BUCKET: ${MINIO_BUCKET:-lakehouse}
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+      POSTGRES_USER: ${POSTGRES_USER:-warehouse}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change_me_postgres_password}
+      POSTGRES_DB: ${POSTGRES_DB:-roadside_dw}
+      POSTGRES_DSN: postgresql://${POSTGRES_USER:-warehouse}:${POSTGRES_PASSWORD:-change_me_postgres_password}@postgres:5432/${POSTGRES_DB:-roadside_dw}
+    volumes:
+      - ./airflow/dags:/opt/airflow/dags:ro
+      - ./pipelines:/opt/platform/pipelines:ro
+      - ./quality:/opt/platform/quality:ro
+      - ./warehouse/dbt:/opt/platform/warehouse/dbt:ro
+      - ./infra/scripts:/opt/platform/infra/scripts:ro
+      - ./backups:/opt/platform/backups
+    command: ["standalone"]
+
+  # ============================================================================
+  # Phase 6: Observability & Dashboards (Prometheus + MongoDB Exporter + Grafana)
+  # ============================================================================
+  mongodb-exporter:
+    image: percona/mongodb_exporter:0.41.2
+    container_name: sedp-mongodb-exporter
+    profiles: ["monitoring"]
+    restart: unless-stopped
+    networks:
+      - data_platform
+    ports:
+      - "9216:9216"
+    environment:
+      MONGODB_URI: mongodb://${MONGO_ROOT_USER:-admin}:${MONGO_ROOT_PASSWORD:-change_me_root_password}@mongo1:27017,mongo2:27017,mongo3:27017/admin?replicaSet=${MONGO_REPLICA_SET:-rs0}
+    command: ["--collect-all"]
+
+  prometheus:
+    image: prom/prometheus:v2.55.1
+    container_name: sedp-prometheus
+    profiles: ["monitoring"]
+    restart: unless-stopped
+    networks:
+      - data_platform
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./monitoring/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./monitoring/prometheus/alerts.yml:/etc/prometheus/alerts.yml:ro
+      - prometheus_data:/prometheus
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.retention.time=7d
+
+  grafana:
+    image: grafana/grafana:11.3.0
+    container_name: sedp-grafana
+    profiles: ["monitoring"]
+    restart: unless-stopped
+    networks:
+      - data_platform
+    ports:
+      - "3000:3000"
+    depends_on:
+      - prometheus
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-change_me_grafana_password}
+      POSTGRES_USER: ${POSTGRES_USER:-warehouse}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change_me_postgres_password}
+      POSTGRES_DB: ${POSTGRES_DB:-roadside_dw}
+    volumes:
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana_data:/var/lib/grafana
+
+networks:
+  data_platform:
+    name: sedp_network
+    driver: bridge
+
+volumes:
+  mongo1_data:
+  mongo2_data:
+  mongo3_data:
+  kafka_data:
+  minio_data:
+  postgres_data:
+  prometheus_data:
+  grafana_data:

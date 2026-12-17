@@ -1,0 +1,39 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Environment & Secrets
+.env
+.env.local
+.env.*.local
+infra/mongo/keyfile
+*.pem
+*.key
+
+# Local data, dumps & logs
+data/
+backups/
+logs/
+*.dump
+*.gz
+*.parquet
+
+# dbt & Airflow
+warehouse/dbt/target/
+warehouse/dbt/dbt_packages/
+warehouse/dbt/logs/
+airflow/logs/
+
+# OS & Editors
+.DS_Store
+Thumbs.db
+.vscode/*.log
+.idea/

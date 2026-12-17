@@ -1,0 +1,20 @@
+{
+  "connector.class": "io.debezium.connector.mongodb.MongoDbConnector",
+  "tasks.max": "1",
+  "mongodb.connection.string": "mongodb://${MONGO_ROOT_USER}:${MONGO_ROOT_PASSWORD}@mongo1:27017,mongo2:27017,mongo3:27017/?replicaSet=${MONGO_REPLICA_SET}&authSource=admin",
+  "topic.prefix": "ops",
+  "database.include.list": "${MONGO_DATABASE}",
+  "collection.include.list": "${MONGO_DATABASE}.service_requests,${MONGO_DATABASE}.drivers,${MONGO_DATABASE}.parts,${MONGO_DATABASE}.search_events,${MONGO_DATABASE}.classes",
+  "capture.mode": "change_streams_update_full",
+  "snapshot.mode": "initial",
+  "tombstones.on.delete": "true",
+  "heartbeat.interval.ms": "10000",
+  "errors.tolerance": "all",
+  "errors.deadletterqueue.topic.name": "ops.dlq.connect",
+  "errors.deadletterqueue.topic.replication.factor": "1",
+  "errors.deadletterqueue.context.headers.enable": "true",
+  "key.converter": "org.apache.kafka.connect.json.JsonConverter",
+  "key.converter.schemas.enable": "false",
+  "value.converter": "org.apache.kafka.connect.json.JsonConverter",
+  "value.converter.schemas.enable": "false"
+}

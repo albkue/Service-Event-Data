@@ -1,0 +1,63 @@
+{
+  "uid": "sedp-overview",
+  "title": "Service-Event Data Platform Overview",
+  "tags": ["roadside", "data-platform", "mongodb", "warehouse"],
+  "timezone": "utc",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "30s",
+  "panels": [
+    {
+      "id": 1,
+      "type": "timeseries",
+      "title": "API Ingest Rate (req/sec)",
+      "datasource": {"type": "prometheus", "uid": "Prometheus"},
+      "gridPos": {"h": 8, "w": 12, "x": 0, "y": 0},
+      "targets": [
+        {
+          "expr": "sum by (collection) (rate(sedp_domain_events_total[1m]))",
+          "legendFormat": "{{collection}}"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "type": "timeseries",
+      "title": "API p95 Latency (seconds)",
+      "datasource": {"type": "prometheus", "uid": "Prometheus"},
+      "gridPos": {"h": 8, "w": 12, "x": 12, "y": 0},
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.95, sum(rate(sedp_api_http_request_duration_seconds_bucket[5m])) by (le))",
+          "legendFormat": "p95"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "type": "table",
+      "title": "Daily Requests & Avg Response Time (Warehouse)",
+      "datasource": {"type": "postgres", "uid": "PostgresWarehouse"},
+      "gridPos": {"h": 8, "w": 12, "x": 0, "y": 8},
+      "targets": [
+        {
+          "format": "table",
+          "rawSql": "SELECT t.full_date, COUNT(*) AS total_requests, ROUND(AVG(f.response_time_sec)::numeric, 1) AS avg_response_sec, SUM(CASE WHEN f.is_completed THEN 1 ELSE 0 END) AS completed FROM analytics.fact_requests f JOIN analytics.dim_time t ON f.date_key = t.date_key GROUP BY t.full_date ORDER BY t.full_date DESC LIMIT 30;"
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "type": "table",
+      "title": "Top Searched Parts (Warehouse)",
+      "datasource": {"type": "postgres", "uid": "PostgresWarehouse"},
+      "gridPos": {"h": 8, "w": 12, "x": 12, "y": 8},
+      "targets": [
+        {
+          "format": "table",
+          "rawSql": "SELECT p.part_name, p.brand, p.class_name, COUNT(*) AS clicks, ROUND(AVG(s.latency_ms)::numeric, 1) AS avg_search_ms FROM analytics.fact_search_events s JOIN analytics.dim_part p ON s.part_id = p.part_id GROUP BY p.part_name, p.brand, p.class_name ORDER BY clicks DESC LIMIT 15;"
+        }
+      ]
+    }
+  ]
+}

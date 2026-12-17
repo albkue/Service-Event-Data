@@ -1,0 +1,12 @@
+version: 2
+
+sources:
+  - name: raw_gold
+    schema: raw_gold
+    description: "Idempotently upserted Gold-layer staging tables loaded by Spark Batch."
+    tables:
+      - name: stg_drivers
+      - name: stg_parts
+      - name: stg_service_requests
+      - name: stg_search_events
+      - name: daily_kpi_summary

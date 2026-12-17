@@ -1,0 +1,12 @@
+service_event_dw:
+  target: dev
+  outputs:
+    dev:
+      type: postgres
+      host: "{{ env_var('POSTGRES_HOST', 'postgres') }}"
+      port: "{{ env_var('POSTGRES_PORT', '5432') | int }}"
+      user: "{{ env_var('POSTGRES_USER', 'warehouse') }}"
+      password: "{{ env_var('POSTGRES_PASSWORD', 'change_me_postgres_password') }}"
+      dbname: "{{ env_var('POSTGRES_DB', 'roadside_dw') }}"
+      schema: analytics
+      threads: 4
